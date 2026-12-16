@@ -254,7 +254,25 @@ api-gateway  POST /api/v1/metrics                        (starts or continues th
 Prometheus metrics, health probes, `alerts.evaluation.lag` (SLO), `alert.evaluation` timer, consumer lag alarms, authorization denials (403/404 rates) per service.
 
 ## 12. Roadmap
-Sharding `metrics` by `meta.deviceId` when one MongoDB replica set is not enough · KEDA autoscaling on consumer lag · Debezium CDC instead of polling outbox (Debezium can carry `trace_parent` as a header) · Avro + Schema Registry · notification-service (alert.events → email/Slack/SMS to the device organization's users, in each user's `language`) · organization-level admin role (customer manages its own users) · maintenance log for technicians (fixes performed, if the business needs it in the system) · time-boxed technician assignments · audience (`aud`) validation per service · mTLS between services (service mesh) · rate limiting at the gateway.
+
+**Scale**
+- MongoDB sharding of `metrics` by device id, once one replica set can't keep up with ingestion
+- KEDA autoscaling of consumers on Kafka consumer lag
+
+**Reliability and contracts**
+- Debezium CDC instead of the polling outbox relay (it can carry `trace_parent` as a header)
+- Avro + Schema Registry for event contracts
+
+**Product**
+- notification-service: `alert.events` → email / Slack / SMS to the device organization's users, in each user's `language`
+- Organization-level admin role (a customer manages its own users)
+- Maintenance log for technicians (fixes performed), if the business needs it in the system
+- Time-boxed technician assignments
+
+**Security**
+- Audience (`aud`) validation per service
+- mTLS between services (service mesh)
+- Rate limiting at the gateway
 
 ## 13. Trade-offs
 - **Polyrepo:** independent ownership, releases and CI, at the cost of version management for shared libraries and cross-repo changes needing several PRs. Mitigated by keeping the shared surface small (event-contracts plus an infrastructure-only starter) and strictly additive.
