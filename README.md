@@ -2,6 +2,7 @@
 
 Runtime glue for the DeviceMon platform: local orchestration, Keycloak realm, Kafka topics, scripts, docs.
 
+* **Technical exam response** (what was built and how to try it): [`SOLUTION.md`](SOLUTION.md)
 * Architecture and trade-offs: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ## Repositories
