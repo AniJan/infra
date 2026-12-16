@@ -1,0 +1,194 @@
+# Local environment for the whole platform. Expects all repos cloned side by side:
+#   workspace/{event-contracts,common,device-service,alert-rule-service,metric-service,alert-service,user-service,api-gateway,infra}
+# Build first: ./scripts/build-all.sh   (installs the libraries, packages every service)
+
+x-service: &service
+  restart: unless-stopped
+  environment: &service-env
+    KAFKA_BOOTSTRAP: kafka:9092
+    DB_USER: devicemon
+    DB_PASSWORD: devicemon
+    # Tokens are issued for the public URL (iss); keys are fetched over the internal network.
+    KEYCLOAK_ISSUER: http://localhost:8180/realms/devicemon
+    KEYCLOAK_JWKS: http://keycloak:8080/realms/devicemon/protocol/openid-connect/certs
+    OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+  depends_on: &service-deps
+    postgres:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+    keycloak:
+      condition: service_healthy
+    jaeger:
+      condition: service_started
+
+services:
+  # Distributed tracing UI: http://localhost:16686 (receives OTLP from every service).
+  # Production: OpenTelemetry Collector (tail sampling, batching) -> Grafana Tempo / Jaeger with storage.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"   # UI
+      - "4318:4318"     # OTLP/HTTP (for services run from the IDE)
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: devicemon
+      POSTGRES_PASSWORD: devicemon
+      POSTGRES_DB: postgres
+    ports: ["${POSTGRES_PORT:-5433}:5432"]   # 5433 on the host: a local PostgreSQL may already use 5432
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U devicemon"]
+      interval: 5s
+      retries: 20
+
+  # metric-service storage (time-series collection). Production: replica set or Atlas, sharded by meta.deviceId.
+  mongo:
+    image: mongo:7.0
+    ports: ["${MONGO_PORT:-27017}:27017"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev", "--import-realm"]   # dev mode: embedded H2. Production: KC_DB=postgres, start --optimized
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:8180        # fixed public URL => stable "iss" claim
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"   # services may call it as http://keycloak:8080
+      KC_HEALTH_ENABLED: "true"
+    ports: ["8180:8080"]
+    volumes:
+      - ./keycloak/devicemon-realm.json:/opt/keycloak/data/import/devicemon-realm.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      retries: 30
+
+  kafka:
+    image: apache/kafka:3.8.0
+    ports: ["29092:29092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      retries: 30
+
+  # Topics are infrastructure (production: Terraform / Strimzi KafkaTopic CRDs).
+  kafka-init:
+    image: apache/kafka:3.8.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        T=/opt/kafka/bin/kafka-topics.sh; B="--bootstrap-server kafka:9092"
+        $$T $$B --create --if-not-exists --topic organization.events.v1 --partitions 3 --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic user.events.v1   --partitions 3  --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic device.events.v1 --partitions 6  --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic rule.events.v1   --partitions 6  --config cleanup.policy=compact
+        $$T $$B --create --if-not-exists --topic metrics.raw.v1   --partitions 12 --config retention.ms=259200000
+        $$T $$B --create --if-not-exists --topic alert.events.v1  --partitions 6
+        for t in organization.events.v1 user.events.v1 device.events.v1 rule.events.v1 metrics.raw.v1; do
+          $$T $$B --create --if-not-exists --topic $$t.DLT --partitions 1
+        done
+
+  user-service:
+    <<: *service
+    build: ../user-service
+    ports: ["8085:8085"]   # direct access: Swagger UI, actuator
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:postgresql://postgres:5432/user_db
+      FLYWAY_LOCATIONS: classpath:db/migration,classpath:db/demo   # demo users matching the realm import
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_USER_SERVICE_SECRET: change-me-user-service-secret
+
+  device-service:
+    <<: *service
+    build: ../device-service
+    ports: ["8081:8081"]   # direct access: Swagger UI, actuator
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:postgresql://postgres:5432/device_db
+
+  alert-rule-service:
+    <<: *service
+    build: ../alert-rule-service
+    ports: ["8082:8082"]   # direct access: Swagger UI, actuator
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:postgresql://postgres:5432/alert_rule_db
+
+  metric-service:
+    <<: *service
+    build: ../metric-service
+    ports: ["8083:8083"]   # direct access: Swagger UI, actuator
+    environment:
+      <<: *service-env
+      MONGO_URI: mongodb://mongo:27017/metric_db
+    depends_on:
+      mongo:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+
+  alert-service:
+    <<: *service
+    build: ../alert-service
+    ports: ["8084:8084"]   # direct access: Swagger UI, actuator
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:postgresql://postgres:5432/alert_db
+
+  api-gateway:
+    build: ../api-gateway
+    restart: unless-stopped
+    ports: ["8090:8090"]
+    environment:
+      KEYCLOAK_ISSUER: http://localhost:8180/realms/devicemon
+      KEYCLOAK_JWKS: http://keycloak:8080/realms/devicemon/protocol/openid-connect/certs
+      OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
+      DEVICE_SERVICE_URL: http://device-service:8081
+      ALERT_RULE_SERVICE_URL: http://alert-rule-service:8082
+      METRIC_SERVICE_URL: http://metric-service:8083
+      ALERT_SERVICE_URL: http://alert-service:8084
+      USER_SERVICE_URL: http://user-service:8085
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      user-service:
+        condition: service_started
+      device-service:
+        condition: service_started
+      alert-rule-service:
+        condition: service_started
+      metric-service:
+        condition: service_started
+      alert-service:
+        condition: service_started
